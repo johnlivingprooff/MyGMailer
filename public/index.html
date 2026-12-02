@@ -18,18 +18,20 @@
   <nav class="nav" aria-label="Main">
     <button id="navCompose" class="navbtn active" type="button">Compose</button>
     <button id="navAnalytics" class="navbtn" type="button">Analytics <span id="navEventDot" class="navdot hidden" title="webhook events received"></span></button>
+    <button id="navSettings" class="navbtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>Settings</button>
   </nav>
   <div class="conn">
     <span id="connDot" class="dot unknown" title="connection status"></span>
     <span id="connText">Not checked</span>
     <button id="verifyBtn" class="btn ghost sm" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>Check API</button>
+    <button id="logoutBtn" class="btn ghost sm" type="button" title="Log out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>Log out</button>
   </div>
 </header>
 
 <div class="notice">
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
-  <span>Sending via <strong>Resend</strong> — verify your domain (<code>eiteone.org</code>) in the Resend dashboard and set
-  <code>MAIL_FROM</code> to an address on it. Free plan: <strong>100 emails/day</strong>. Each recipient still gets an individual personalised email.</span>
+  <span>Sending via <strong>Resend</strong> — verify your domain (<code id="noticeDomain">your verified domain</code>) in the Resend dashboard.
+  The sending domain and <strong>API key can be changed in Settings</strong>. Free plan: <strong>100 emails/day</strong>. Each recipient still gets an individual personalised email.</span>
 </div>
 
 <main class="layout" id="composeView">
@@ -195,7 +197,69 @@
   </section>
 </main>
 
+<main class="alayout hidden" id="settingsView">
+  <!-- Sender -->
+  <section class="card full">
+    <h2>Sender <span class="muted small">— dynamic domain + Resend API key</span></h2>
+    <p class="muted">Active sender: <strong id="activeSenderLine">…</strong> <span id="activeProfileLine" class="muted small"></span></p>
+    <p class="muted small">Switching a saved sender changes which <strong>domain</strong> emails are sent from and which <strong>Resend API key</strong> authenticates them — for everything else nothing changes. Keys are stored <strong>encrypted server-side</strong> and shown only as a mask; the matching domain must be verified in that key's Resend account. The first saved sender is activated automatically.</p>
+  </section>
+
+  <!-- Add / edit -->
+  <section class="card full">
+    <h2 id="profileFormTitle">Add sender</h2>
+    <form id="profileForm">
+      <input type="hidden" id="profileId" />
+      <div class="row2">
+        <label>Profile name
+          <input id="profileName" type="text" placeholder="e.g. Eiteone prod" autocomplete="off" required />
+        </label>
+        <label>From address <span class="muted">(domain you're working in)</span>
+          <input id="profileFrom" type="email" placeholder="hello@yourdomain.com" autocomplete="off" required />
+        </label>
+      </div>
+      <label>Resend API key
+        <input id="profileApiKey" type="password" placeholder="re_…" autocomplete="off" spellcheck="false" />
+      </label>
+      <p id="profileKeyHint" class="muted small">Resend dashboard → API Keys → a secret <code>re_…</code> key whose account has this domain verified. When editing, leave blank to keep the saved key.</p>
+      <div class="row">
+        <button id="saveProfileBtn" class="btn primary" type="submit">Save sender</button>
+        <button id="cancelProfileBtn" class="btn ghost hidden" type="button">Cancel edit</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Saved -->
+  <section class="card full">
+    <h2>Saved senders</h2>
+    <div id="profileList" class="profile-list"></div>
+    <div id="profileFallback" class="muted small"></div>
+  </section>
+
+  <!-- Password -->
+  <section class="card full">
+    <h2>Password protection</h2>
+    <p class="muted small">This tool is password protected. The password is enforced on the server — it also protects sending, settings, analytics and API keys. Set <code>APP_PASSWORD</code> in <code>.env</code> (or use the one printed once to the server console on first boot) and restart. The only public endpoint is the Resend webhook.</p>
+  </section>
+</main>
+
 <footer>Sent via <code>Resend</code> · Each recipient gets an individual personalised email · <span id="senderLine"></span></footer>
+
+<!-- Password gate -->
+<div id="loginOverlay" class="login-overlay">
+  <div class="login-card" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <span class="logo-badge login-logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></span>
+    <h2 id="loginTitle">81Mailer is locked</h2>
+    <p class="muted">Enter the admin password to continue.</p>
+    <form id="loginForm">
+      <label for="loginPassword">Password</label>
+      <input id="loginPassword" type="password" autocomplete="current-password" required />
+      <div id="loginError" class="err-msg" role="alert"></div>
+      <button id="loginBtn" class="btn primary" type="submit">Unlock</button>
+    </form>
+    <p class="muted small">Password protection is enforced on the server, not just hidden in the UI.</p>
+  </div>
+</div>
 
 <script src="app.js"></script>
 </body>

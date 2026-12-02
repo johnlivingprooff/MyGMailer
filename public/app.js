@@ -317,10 +317,10 @@ $('delay').addEventListener('input', updateEstimates);
 async function checkSmtp(silent = false) {
   try {
     const [health, verify] = await Promise.all([
-      fetch('/api/health').then((r) => r.json()),
-      fetch('/api/verify').then((r) => r.json().then((j) => ({ ...j, status: r.status }))),
+      apiFetch('/api/health').then((r) => r.json()),
+      apiFetch('/api/verify').then((r) => r.json().then((j) => ({ ...j, status: r.status }))),
     ]);
-    $('senderLine').textContent = health.sender ? `sender: ${health.sender}` : 'sender not configured';
+    updateSenderDisplays(health.sender);
     if (verify.success) {
       $('connDot').className = 'dot ok';
       $('connText').textContent = health.sender || 'Resend ready';
@@ -335,13 +335,34 @@ async function checkSmtp(silent = false) {
     $('connText').textContent = 'API unreachable';
   }
 }
+
+function domainOf(address) {
+  return String(address || '').split('@')[1]?.toLowerCase() || '';
+}
+
+// Keep footer, header notice and sender line in sync with the active sender.
+function updateSenderDisplays(sender) {
+  const el = $('senderLine'); if (el) el.textContent = sender ? `sender: ${sender}` : 'sender not configured';
+  const nd = $('noticeDomain'); if (nd) nd.textContent = sender ? domainOf(sender) || sender : 'your verified domain';
+}
 $('verifyBtn').addEventListener('click', () => checkSmtp(false));
+$('logoutBtn').addEventListener('click', async () => {
+  try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch { /* ignore */ }
+  switchView('compose');
+  showLogin();
+});
 
 // ---------- Send ----------
 function toast(msg, ok) {
   const el = $('status');
-  el.textContent = msg;
-  el.className = 'status ' + (ok ? 'ok' : 'err');
+  if (el) { el.textContent = msg; el.className = 'status ' + (ok ? 'ok' : 'err'); }
+  // Floating toast so feedback is visible in every view (Compose/Analytics/Settings).
+  let t = $('toastFloat');
+  if (!t) { t = document.createElement('div'); t.id = 'toastFloat'; t.className = 'toast-float hidden'; document.body.appendChild(t); }
+  t.textContent = msg;
+  t.className = 'toast-float ' + (ok ? 'ok' : 'err');
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.add('hidden'), 3200);
 }
 
 function logLine(text, cls = 'info', errMsg = '') {
@@ -397,9 +418,8 @@ async function sendBulk(retryOnly) {
   recipients.forEach((r) => logLine(`Queued ${r.email}`, 'pending'));
 
   try {
-    const res = await fetch('/api/send-bulk', {
+    const res = await apiFetch('/api/send-bulk', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         recipients,
         subject,
@@ -453,21 +473,41 @@ $('exportBtn').addEventListener('click', () => {
   a.click();
 });
 
-// ---------- Views (Compose / Analytics) ----------
+// ---------- Views (Compose / Analytics / Settings) ----------
 function switchView(view) {
   state.view = view;
   $('composeView').classList.toggle('hidden', view !== 'compose');
   $('analyticsView').classList.toggle('hidden', view !== 'analytics');
+  $('settingsView').classList.toggle('hidden', view !== 'settings');
   $('navCompose').classList.toggle('active', view === 'compose');
   $('navAnalytics').classList.toggle('active', view === 'analytics');
+  $('navSettings').classList.toggle('active', view === 'settings');
   if (view === 'analytics') loadAnalytics();
+  if (view === 'settings') loadSettings();
 }
 $('navCompose').addEventListener('click', () => switchView('compose'));
 $('navAnalytics').addEventListener('click', () => switchView('analytics'));
+$('navSettings').addEventListener('click', () => switchView('settings'));
 
 // ---------- Analytics (audit trail + delivery & engagement KPIs) ----------
+// All API calls go through apiFetch: same-origin cookies + uniform 401 handling.
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+  });
+  if (res.status === 401) {
+    showLogin();
+    const err = new Error('Password required');
+    err.code = 'UNAUTHORIZED';
+    throw err;
+  }
+  return res;
+}
+
 async function apiGet(url) {
-  const r = await fetch(url);
+  const r = await apiFetch(url);
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.message || `Request failed (${r.status})`);
   return j;
@@ -620,9 +660,212 @@ $('rangeSelect').addEventListener('change', loadAnalytics);
 $('refreshAnalytics').addEventListener('click', loadAnalytics);
 $('moreSends').addEventListener('click', () => loadSends(false));
 
+// ---------- Password gate ----------
+function showLogin() {
+  $('loginOverlay').classList.remove('hidden');
+  document.body.classList.add('locked');
+  $('loginError').textContent = '';
+  setTimeout(() => { try { $('loginPassword').focus(); } catch {} }, 50);
+}
+
+function hideLogin() {
+  $('loginOverlay').classList.add('hidden');
+  document.body.classList.remove('locked');
+}
+
+$('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = $('loginBtn');
+  const password = $('loginPassword').value;
+  btn.disabled = true;
+  $('loginError').textContent = '';
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      $('loginError').textContent = data.message || 'Incorrect password';
+      return;
+    }
+    $('loginPassword').value = '';
+    hideLogin();
+    initApp();
+  } catch {
+    $('loginError').textContent = 'Could not reach the server.';
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function initApp() {
+  renderRecipients();
+  renderAttachments();
+  checkSmtp(true);
+  // Keep analytics fresh while it's on screen (webhook events land any time).
+  if (!window.__analyticsTimer) {
+    window.__analyticsTimer = setInterval(() => { if (state.view === 'analytics' && !analytics.loading) loadAnalytics(); }, 30000);
+  }
+}
+
+async function boot() {
+  try {
+    const r = await fetch('/api/auth/session', { credentials: 'same-origin' });
+    const j = await r.json().catch(() => ({}));
+    if (j.authenticated) { hideLogin(); initApp(); } else { showLogin(); }
+  } catch {
+    showLogin();
+  }
+}
+
+// ---------- Settings: switchable sender (Resend API key + domain) ----------
+let settingsState = { profiles: [], active: null, fallback: {} };
+
+async function loadSettings() {
+  try {
+    const data = await apiGet('/api/settings/profiles');
+    settingsState = data;
+    renderProfiles();
+    renderActiveSender();
+  } catch (err) {
+    $('profileList').innerHTML = `<div class="err-msg">Could not load senders: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderActiveSender() {
+  const active = settingsState.active;
+  const fb = settingsState.fallback || {};
+  const sender = active ? active.mailFrom : (fb.mailFrom || null);
+  $('activeSenderLine').textContent = sender || 'not configured';
+  $('activeProfileLine').textContent = active
+    ? `· profile “${active.name}” · key ${active.keyMask || '—'}`
+    : (fb.apiKeyConfigured ? '· using RESEND_API_KEY + MAIL_FROM from .env' : '· no API key yet');
+  updateSenderDisplays(sender);
+  const fbEl = $('profileFallback');
+  fbEl.textContent = (fb.apiKeyConfigured || fb.mailFrom)
+    ? `Fallback when no profile is active: ${fb.mailFrom || 'no From address'} · API key ${fb.apiKeyConfigured ? 'set in .env' : 'not set in .env'}.`
+    : '';
+}
+
+function renderProfiles() {
+  const list = $('profileList');
+  list.innerHTML = '';
+  if (!settingsState.profiles.length) {
+    list.innerHTML = '<div class="muted small">No saved senders yet. Add one above.</div>';
+    return;
+  }
+  for (const p of settingsState.profiles) {
+    const row = document.createElement('div');
+    row.className = 'profile-row' + (p.isActive ? ' active' : '');
+    row.innerHTML =
+      `<div class="profile-main">` +
+      `<strong>${escapeHtml(p.name)}</strong> ${p.isActive ? '<span class="pill sent">Active</span>' : ''}` +
+      `<div class="vars">from ${escapeHtml(p.mailFrom)} · key <code>${escapeHtml(p.keyMask || '—')}</code></div>` +
+      `</div>` +
+      `<div class="row profile-actions">` +
+      (p.isActive ? '' : `<button class="btn ghost sm activateBtn" type="button" data-id="${escapeHtml(p.id)}">Activate</button>`) +
+      `<button class="btn ghost sm verifyBtn" type="button" data-id="${escapeHtml(p.id)}">Verify</button>` +
+      `<button class="btn ghost sm editBtn" type="button" data-id="${escapeHtml(p.id)}">Edit</button>` +
+      `<button class="btn ghost sm deleteBtn" type="button" data-id="${escapeHtml(p.id)}">Delete</button>` +
+      `</div>`;
+    list.appendChild(row);
+  }
+  list.querySelectorAll('.activateBtn').forEach((b) => b.addEventListener('click', () => activateProfile(b.dataset.id)));
+  list.querySelectorAll('.verifyBtn').forEach((b) => b.addEventListener('click', () => verifyProfile(b.dataset.id)));
+  list.querySelectorAll('.editBtn').forEach((b) => b.addEventListener('click', () => editProfile(b.dataset.id)));
+  list.querySelectorAll('.deleteBtn').forEach((b) => b.addEventListener('click', () => deleteProfile(b.dataset.id)));
+}
+
+async function activateProfile(id) {
+  try {
+    await apiFetch(`/api/settings/profiles/${encodeURIComponent(id)}/activate`, { method: 'POST', body: '{}' });
+    await loadSettings();
+    await checkSmtp(true);
+    toast('Active sender changed', true);
+  } catch (err) { toast('Could not activate: ' + err.message, false); }
+}
+
+async function verifyProfile(id) {
+  toast('Verifying…', true);
+  try {
+    const j = await apiFetch(`/api/settings/profiles/${encodeURIComponent(id)}/verify`, { method: 'POST', body: '{}' });
+    const data = await j.json().catch(() => ({}));
+    toast(data.message || (data.success ? 'OK' : 'Verification failed'), Boolean(data.success));
+  } catch (err) { toast('Verify failed: ' + err.message, false); }
+}
+
+function editProfile(id) {
+  const p = settingsState.profiles.find((x) => x.id === id);
+  if (!p) return;
+  $('profileId').value = p.id;
+  $('profileName').value = p.name;
+  $('profileFrom').value = p.mailFrom;
+  $('profileApiKey').value = '';
+  $('profileApiKey').placeholder = `saved key ${p.keyMask || ''} — leave blank to keep`;
+  $('profileFormTitle').textContent = 'Edit sender';
+  $('cancelProfileBtn').classList.remove('hidden');
+  $('saveProfileBtn').textContent = 'Update sender';
+  $('profileName').focus();
+}
+
+function resetProfileForm() {
+  $('profileId').value = '';
+  $('profileName').value = '';
+  $('profileFrom').value = '';
+  $('profileApiKey').value = '';
+  $('profileApiKey').placeholder = 're_…';
+  $('profileFormTitle').textContent = 'Add sender';
+  $('cancelProfileBtn').classList.add('hidden');
+  $('saveProfileBtn').textContent = 'Save sender';
+}
+
+$('cancelProfileBtn').addEventListener('click', resetProfileForm);
+
+$('profileForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = $('profileId').value;
+  const payload = {
+    name: $('profileName').value.trim(),
+    mailFrom: $('profileFrom').value.trim().toLowerCase(),
+    apiKey: $('profileApiKey').value.trim(),
+  };
+  if (id && !payload.apiKey) delete payload.apiKey; // blank keeps saved key
+  if (!id && !payload.apiKey) return toast('API key is required for a new sender.', false);
+  const btn = $('saveProfileBtn');
+  btn.disabled = true;
+  try {
+    const res = await apiFetch(
+      id ? `/api/settings/profiles/${encodeURIComponent(id)}` : '/api/settings/profiles',
+      { method: id ? 'PUT' : 'POST', body: JSON.stringify(payload) }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) throw new Error(data.message || 'Save failed');
+    resetProfileForm();
+    await loadSettings();
+    await checkSmtp(true);
+    toast(id ? 'Sender updated' : 'Sender saved', true);
+  } catch (err) {
+    toast('Could not save sender: ' + err.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function deleteProfile(id) {
+  const p = settingsState.profiles.find((x) => x.id === id);
+  if (!window.confirm(`Delete sender “${p ? p.name : id}”? Its API key will be removed.`)) return;
+  try {
+    const res = await apiFetch(`/api/settings/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) throw new Error(data.message || 'Delete failed');
+    await loadSettings();
+    await checkSmtp(true);
+    toast('Sender deleted', true);
+  } catch (err) { toast('Could not delete: ' + err.message, false); }
+}
+
 // init
-renderRecipients();
-renderAttachments();
-checkSmtp(true);
-// Keep analytics fresh while it's on screen (webhook events land any time).
-setInterval(() => { if (state.view === 'analytics' && !analytics.loading) loadAnalytics(); }, 30000);
+boot();

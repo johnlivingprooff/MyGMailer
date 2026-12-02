@@ -4,8 +4,11 @@ const { Resend } = require('resend');
 const cors = require('cors');
 const path = require('path');
 const crypto = require('crypto');
-require('dotenv').config();
+// Load .env from the project root regardless of where the server was started
+// from (e.g. after renaming the directory).
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 const db = require('./db'); // Postgres audit store (batches, messages, events)
+const auth = require('./auth'); // password gate + encrypted sender keys
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -19,13 +22,48 @@ app.use(express.urlencoded({ limit: '30mb', extended: true }));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function getResend() {
-  return new Resend(process.env.RESEND_API_KEY || '');
+// Resolve the active sender on every request so domain/key switches made in
+// Settings take effect immediately — no .env edits and no server restart.
+const FALLBACK_FROM = 'hello@eiteone.org';
+
+async function getActiveConfig() {
+  const profile = await db.getActiveSenderProfile();
+  if (profile && profile.apiKey && profile.mailFrom) {
+    return {
+      id: profile.id,
+      name: profile.name,
+      apiKey: profile.apiKey,
+      mailFrom: profile.mailFrom,
+    };
+  }
+  // Backwards compatible: use .env until a profile is saved/activated.
+  return {
+    id: null,
+    name: 'Environment (.env)',
+    apiKey: process.env.RESEND_API_KEY || '',
+    mailFrom: process.env.MAIL_FROM || '',
+  };
 }
 
-function getFrom(fromName) {
-  const addr = process.env.MAIL_FROM || 'hello@eiteone.org';
+function getResend(apiKey) {
+  return new Resend(apiKey || '');
+}
+
+function getFrom(fromName, mailFrom) {
+  const addr = mailFrom || process.env.MAIL_FROM || FALLBACK_FROM;
   return fromName ? `"${fromName}" <${addr}>` : addr;
+}
+
+function domainOf(address) {
+  return String(address || '').split('@')[1]?.toLowerCase() || '';
+}
+
+// domains.list() entries look like { name, status }. 'verified' means the
+// domain is ready to send in that particular Resend account.
+function domainStatus(domains, address) {
+  const name = domainOf(address);
+  const found = (domains || []).find((d) => String(d?.name || '').toLowerCase() === name);
+  return found?.status || null;
 }
 
 // "a@x.com, b@y.com" -> ["a@x.com", "b@y.com"]
@@ -109,6 +147,67 @@ function renderTemplate(str = '', vars = {}) {
   });
 }
 
+// ---- Password gate ----
+// The UI is a convenience; enforcement lives here so nobody can send mail or
+// change sender settings by calling the API directly.
+const PUBLIC_API = new Set([
+  '/api/auth/login',
+  '/api/auth/logout',
+  '/api/auth/session',
+  '/api/webhooks/resend', // Resend cannot present a browser session
+  '/api/health',
+]);
+
+app.use('/api', (req, res, next) => {
+  const pathname = req.originalUrl.split('?')[0];
+  if (PUBLIC_API.has(pathname) || auth.isAuthenticated(req)) return next();
+  return res.status(401).json({ success: false, code: 'UNAUTHORIZED', message: 'Password required' });
+});
+
+// Simple per-IP throttle against password guessing.
+const loginAttempts = new Map();
+function loginThrottled(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip) || { count: 0, until: 0 };
+  if (rec.until > now) return true;
+  if (rec.count >= 10) {
+    rec.until = now + 15 * 60 * 1000;
+    rec.count = 0;
+    loginAttempts.set(ip, rec);
+    return true;
+  }
+  return false;
+}
+function noteFailedLogin(ip) {
+  const rec = loginAttempts.get(ip) || { count: 0, until: 0 };
+  rec.count += 1;
+  loginAttempts.set(ip, rec);
+}
+
+app.post('/api/auth/login', (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (loginThrottled(ip)) {
+    return res.status(429).json({ success: false, message: 'Too many attempts. Try again in 15 minutes.' });
+  }
+  const password = req.body?.password;
+  if (!auth.checkPassword(password)) {
+    noteFailedLogin(ip);
+    return res.status(401).json({ success: false, message: 'Incorrect password' });
+  }
+  loginAttempts.delete(ip);
+  auth.setSession(res);
+  res.json({ success: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  auth.clearSession(res);
+  res.json({ success: true });
+});
+
+app.get('/api/auth/session', (req, res) => {
+  res.json({ authenticated: auth.isAuthenticated(req) });
+});
+
 // ---- Audit trail: Postgres via db.js (batches, messages, webhook events). ----
 // Tables are auto-created on boot; the server refuses to start if Postgres
 // is unreachable (fail fast — a silent fallback would diverge from reality).
@@ -148,33 +247,173 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    ok: true,
-    service: '81Mailer bulk mailer',
-    provider: 'resend',
-    sender: process.env.MAIL_FROM || null,
-    configured: Boolean(process.env.RESEND_API_KEY && process.env.MAIL_FROM),
-  });
+app.get('/api/health', async (req, res) => {
+  try {
+    const cfg = await getActiveConfig();
+    res.json({
+      ok: true,
+      service: '81Mailer bulk mailer',
+      provider: 'resend',
+      sender: cfg.mailFrom || null,
+      profile: cfg.name,
+      profileId: cfg.id,
+      configured: Boolean(cfg.apiKey && cfg.mailFrom),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, service: '81Mailer bulk mailer', message: err.message });
+  }
 });
 
 app.get('/api/verify', async (req, res) => {
-  if (!process.env.RESEND_API_KEY) {
-    return res.status(500).json({ success: false, message: 'RESEND_API_KEY not set in .env' });
+  let cfg;
+  try {
+    cfg = await getActiveConfig();
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Could not read sender settings: ' + err.message });
   }
-  if (!process.env.MAIL_FROM) {
-    return res.status(500).json({ success: false, message: 'MAIL_FROM not set in .env (e.g. hello@eiteone.org)' });
+  if (!cfg.apiKey) {
+    return res.status(500).json({
+      success: false,
+      message: cfg.id ? 'Active sender profile has no API key' : 'RESEND_API_KEY not set in .env and no sender profile is active',
+    });
+  }
+  if (!cfg.mailFrom) {
+    return res.status(500).json({ success: false, message: 'Add a From address in Settings' });
   }
   try {
-    const { error } = await getResend().domains.list();
+    const { data, error } = await getResend(cfg.apiKey).domains.list();
     if (error) throw new Error(error.message || JSON.stringify(error));
-    res.json({ success: true, message: `Resend ready, sending as ${process.env.MAIL_FROM}` });
+    const status = domainStatus(data?.data || data, cfg.mailFrom);
+    const domainNote = status
+      ? status === 'verified'
+        ? ` Domain ${domainOf(cfg.mailFrom)} is verified.`
+        : ` Domain ${domainOf(cfg.mailFrom)} status: ${status}.`
+      : ` Domain ${domainOf(cfg.mailFrom)} not found in that account.`;
+    res.json({
+      success: true,
+      sender: cfg.mailFrom,
+      profile: cfg.name,
+      message: `Resend ready (${cfg.name}), sending as ${cfg.mailFrom}.${domainNote}`,
+    });
   } catch (err) {
     console.error('Resend verify failed:', err);
     res.status(500).json({
       success: false,
-      message: 'Resend verification failed. Check RESEND_API_KEY + verified domain. ' + (err.message || err),
+      message: 'Resend verification failed. Check the active API key + verified domain. ' + (err.message || err),
     });
+  }
+});
+
+// ---- Sender settings (password protected by the guard above) ----
+
+function cleanProfileInput(body, partial = false) {
+  const out = {};
+  if (!partial || body.name !== undefined) out.name = String(body.name || '').trim().slice(0, 80);
+  if (!partial || body.mailFrom !== undefined) out.mailFrom = String(body.mailFrom || '').trim().toLowerCase();
+  if (body.apiKey !== undefined) out.apiKey = String(body.apiKey || '').trim();
+  return out;
+}
+
+function validateProfileInput(input, partial = false) {
+  if (!partial || input.name !== undefined) {
+    if (!input.name) return 'Profile name is required';
+  }
+  if (!partial || input.mailFrom !== undefined) {
+    if (!EMAIL_RE.test(input.mailFrom || '')) return 'From address must be a valid email (e.g. hello@yourdomain.com)';
+  }
+  if (input.apiKey && !/^re_\S+$/.test(input.apiKey)) {
+    return 'API key should look like re_xxxxxxxx (Resend secret key)';
+  }
+  return null;
+}
+
+app.get('/api/settings/profiles', async (req, res) => {
+  try {
+    const profiles = await db.listSenderProfiles();
+    res.json({
+      ok: true,
+      active: db.publicProfile(profiles.find((p) => p.isActive) || null),
+      profiles: profiles.map(db.publicProfile),
+      fallback: {
+        apiKeyConfigured: Boolean(process.env.RESEND_API_KEY),
+        mailFrom: process.env.MAIL_FROM || null,
+        used: !profiles.some((p) => p.isActive),
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: 'Could not load sender profiles: ' + err.message });
+  }
+});
+
+app.post('/api/settings/profiles', async (req, res) => {
+  const input = cleanProfileInput(req.body || {});
+  const invalid = validateProfileInput(input);
+  if (invalid) return res.status(400).json({ ok: false, message: invalid });
+  if (!input.apiKey) return res.status(400).json({ ok: false, message: 'API key is required' });
+  try {
+    const created = await db.createSenderProfile(input);
+    res.json({ ok: true, profile: db.publicProfile(created) });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: 'Could not save sender profile: ' + err.message });
+  }
+});
+
+app.put('/api/settings/profiles/:id', async (req, res) => {
+  const input = cleanProfileInput(req.body || {}, true);
+  const invalid = validateProfileInput(input, true);
+  if (invalid) return res.status(400).json({ ok: false, message: invalid });
+  try {
+    const updated = await db.updateSenderProfile(req.params.id, input);
+    if (!updated) return res.status(404).json({ ok: false, message: 'Sender profile not found' });
+    res.json({ ok: true, profile: db.publicProfile(updated) });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: 'Could not update sender profile: ' + err.message });
+  }
+});
+
+app.delete('/api/settings/profiles/:id', async (req, res) => {
+  try {
+    const result = await db.deleteSenderProfile(req.params.id);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ ok: false, message: err.message });
+    res.status(500).json({ ok: false, message: 'Could not delete sender profile: ' + err.message });
+  }
+});
+
+app.post('/api/settings/profiles/:id/activate', async (req, res) => {
+  try {
+    const active = await db.setActiveSenderProfile(req.params.id);
+    res.json({ ok: true, profile: db.publicProfile(active) });
+  } catch (err) {
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ ok: false, message: err.message });
+    res.status(500).json({ ok: false, message: 'Could not activate sender profile: ' + err.message });
+  }
+});
+
+// Verify a specific profile without activating it (safe: key never echoed).
+app.post('/api/settings/profiles/:id/verify', async (req, res) => {
+  try {
+    const profile = await db.getSenderProfile(req.params.id);
+    if (!profile) return res.status(404).json({ ok: false, message: 'Sender profile not found' });
+    if (!profile.apiKey) return res.json({ ok: true, success: false, message: 'Profile has no API key' });
+    const { data, error } = await getResend(profile.apiKey).domains.list();
+    if (error) {
+      return res.json({ ok: true, success: false, message: error.message || JSON.stringify(error) });
+    }
+    const status = domainStatus(data?.data || data, profile.mailFrom);
+    if (status === 'verified') {
+      return res.json({ ok: true, success: true, message: `API key works — ${domainOf(profile.mailFrom)} is verified in this account` });
+    }
+    return res.json({
+      ok: true,
+      success: false,
+      message: status
+        ? `API key works, but ${domainOf(profile.mailFrom)} status is "${status}" — verify it in Resend first`
+        : `API key works, but ${domainOf(profile.mailFrom)} is not listed in this account`,
+    });
+  } catch (err) {
+    res.json({ ok: true, success: false, message: 'Verification failed: ' + (err.message || err) });
   }
 });
 
@@ -184,6 +423,15 @@ app.post('/api/send-email', async (req, res) => {
   if (!subject || !message || !email) {
     return res.status(400).json({ success: false, message: 'email, subject and message are required' });
   }
+  let cfg;
+  try {
+    cfg = await getActiveConfig();
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Could not read sender settings: ' + err.message });
+  }
+  if (!cfg.apiKey || !cfg.mailFrom) {
+    return res.status(500).json({ success: false, message: 'No active sender — set an API key and From address in Settings' });
+  }
   const ccList = parseAddressList(cc);
   let attachments = [];
   try {
@@ -192,10 +440,11 @@ app.post('/api/send-email', async (req, res) => {
     return res.status(400).json({ success: false, message: err.message });
   }
   try {
-    const { data: resendData, error } = await getResend().emails.send({
-      from: getFrom(),
+    const from = getFrom(undefined, cfg.mailFrom);
+    const { data: resendData, error } = await getResend(cfg.apiKey).emails.send({
+      from,
       replyTo: email,
-      to: process.env.MAIL_FROM,
+      to: cfg.mailFrom,
       ...(ccList.length ? { cc: ccList } : {}),
       subject,
       text: `From: ${name || 'Unknown'} <${email}>\n\n${message}`,
@@ -208,13 +457,13 @@ app.post('/api/send-email', async (req, res) => {
         kind: 'single',
         createdAt: new Date().toISOString(),
         subject,
-        from: getFrom(),
+        from,
         fromName: null,
         replyTo: email,
         cc: ccList,
         counts: { total: 1, sent: 1, failed: 0 },
         attachments: attachments.map((a) => ({ filename: a.filename, size: Buffer.from(a.content, 'base64').length })),
-        messages: [{ email: process.env.MAIL_FROM, name: name || null, status: 'sent', initial: 'sent', resendId: resendData?.id || null, error: null }],
+        messages: [{ email: cfg.mailFrom, name: name || null, status: 'sent', initial: 'sent', resendId: resendData?.id || null, error: null }],
       });
     } catch (dbErr) {
       console.error('Audit write failed (email was sent):', dbErr.message);
@@ -241,10 +490,16 @@ app.post('/api/send-email', async (req, res) => {
 app.post('/api/send-bulk', async (req, res) => {
   let { recipients, subject, text, html, fromName, replyTo, cc, delayMs, attachments: rawAttachments } = req.body;
 
-  if (!process.env.RESEND_API_KEY || !process.env.MAIL_FROM) {
+  let cfg;
+  try {
+    cfg = await getActiveConfig();
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Could not read sender settings: ' + err.message });
+  }
+  if (!cfg.apiKey || !cfg.mailFrom) {
     return res.status(500).json({
       success: false,
-      message: 'Server not configured: set RESEND_API_KEY and MAIL_FROM in .env',
+      message: 'No active sender — add an API key and From address in Settings (or set RESEND_API_KEY/MAIL_FROM in .env)',
     });
   }
   if (!subject) return res.status(400).json({ success: false, message: 'subject is required' });
@@ -305,8 +560,8 @@ app.post('/api/send-bulk', async (req, res) => {
 
   delayMs = Math.max(0, Math.min(Number(delayMs ?? 500) || 0, 60000));
 
-  const resend = getResend();
-  const from = getFrom(fromName);
+  const resend = getResend(cfg.apiKey);
+  const from = getFrom(fromName, cfg.mailFrom);
 
   const results = [];
   let sent = 0;

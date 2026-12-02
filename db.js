@@ -3,6 +3,8 @@
 // Connection: DATABASE_URL (e.g. Neon), else pg's PG* env vars / local socket.
 // Tables are auto-created on boot (CREATE TABLE IF NOT EXISTS).
 const { Pool } = require('pg');
+const crypto = require('crypto');
+const auth = require('./auth');
 
 const pool = new Pool(
   process.env.DATABASE_URL
@@ -65,6 +67,20 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_events_email ON events(email_id);
+
+-- Switchable sender configurations (Resend API key + sending domain).
+-- API keys are stored encrypted (see auth.js); only one profile can be active.
+CREATE TABLE IF NOT EXISTS sender_profiles (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  api_key_enc TEXT NOT NULL,
+  mail_from   TEXT NOT NULL,
+  is_active   BOOLEAN NOT NULL DEFAULT false,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sender_profiles_active
+  ON sender_profiles(is_active) WHERE is_active;
 `;
 
 const iso = (v) => (v instanceof Date ? v.toISOString() : v ?? null);
@@ -329,4 +345,133 @@ async function getBatch(id) {
   };
 }
 
-module.exports = { initDb, recordBatch, applyWebhookEvent, getStatus, getSummary, listSends, getBatch };
+// ---- Switchable sender profiles (Resend API key + from address) ----
+
+function fromRow(r) {
+  if (!r) return null;
+  const apiKey = auth.decrypt(r.api_key_enc);
+  return {
+    id: r.id,
+    name: r.name,
+    mailFrom: r.mail_from,
+    apiKey,
+    keyMask: auth.maskKey(apiKey),
+    isActive: Boolean(r.is_active),
+    createdAt: iso(r.created_at),
+    updatedAt: iso(r.updated_at),
+  };
+}
+
+// Never send a decrypted key back to the browser.
+function publicProfile(p) {
+  if (!p) return null;
+  const { apiKey: _secret, ...safe } = p;
+  return safe;
+}
+
+async function getProfileRow(id) {
+  const { rows } = await pool.query('SELECT * FROM sender_profiles WHERE id = $1', [id]);
+  return rows[0] || null;
+}
+
+async function listSenderProfiles() {
+  const { rows } = await pool.query(
+    'SELECT * FROM sender_profiles ORDER BY created_at ASC, id ASC'
+  );
+  return rows.map(fromRow);
+}
+
+async function getActiveSenderProfile() {
+  const { rows } = await pool.query('SELECT * FROM sender_profiles WHERE is_active = true LIMIT 1');
+  return fromRow(rows[0]);
+}
+
+async function getSenderProfile(id) {
+  return fromRow(await getProfileRow(id));
+}
+
+async function createSenderProfile({ name, apiKey, mailFrom }) {
+  const id = crypto.randomUUID();
+  const { rows: count } = await pool.query('SELECT count(*)::int AS n FROM sender_profiles');
+  const isActive = count[0].n === 0; // first saved profile becomes active immediately
+  const { rows } = await pool.query(
+    `INSERT INTO sender_profiles (id, name, api_key_enc, mail_from, is_active)
+     VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+    [id, name, auth.encrypt(apiKey), mailFrom, isActive]
+  );
+  return fromRow(rows[0]);
+}
+
+async function updateSenderProfile(id, patch) {
+  const row = await getProfileRow(id);
+  if (!row) return null;
+  const name = patch.name !== undefined ? patch.name : row.name;
+  const mailFrom = patch.mailFrom !== undefined ? patch.mailFrom : row.mail_from;
+  // Blank key on edit = keep the existing one (the UI only shows a mask).
+  const apiKeyEnc = patch.apiKey ? auth.encrypt(patch.apiKey) : row.api_key_enc;
+  const { rows } = await pool.query(
+    `UPDATE sender_profiles SET name=$2, api_key_enc=$3, mail_from=$4, updated_at=now()
+     WHERE id=$1 RETURNING *`,
+    [id, name, apiKeyEnc, mailFrom]
+  );
+  return fromRow(rows[0]);
+}
+
+async function setActiveSenderProfile(id) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query('SELECT id FROM sender_profiles WHERE id = $1', [id]);
+    if (!found.rowCount) {
+      const err = new Error('Sender profile not found');
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+    await client.query('UPDATE sender_profiles SET is_active = false WHERE is_active = true');
+    await client.query('UPDATE sender_profiles SET is_active = true WHERE id = $1', [id]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+  return getSenderProfile(id);
+}
+
+async function deleteSenderProfile(id) {
+  const client = await pool.connect();
+  let wasActive = false;
+  try {
+    await client.query('BEGIN');
+    const found = await client.query('SELECT is_active FROM sender_profiles WHERE id = $1', [id]);
+    if (!found.rowCount) {
+      const err = new Error('Sender profile not found');
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+    wasActive = Boolean(found.rows[0].is_active);
+    await client.query('DELETE FROM sender_profiles WHERE id = $1', [id]);
+    if (wasActive) {
+      // Keep sending possible: fall back to another saved profile, else .env.
+      await client.query(
+        `UPDATE sender_profiles SET is_active = true
+         WHERE id = (SELECT id FROM sender_profiles ORDER BY created_at ASC, id ASC LIMIT 1)`
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { wasActive };
+}
+
+module.exports = {
+  initDb, recordBatch, applyWebhookEvent, getStatus, getSummary, listSends, getBatch,
+  listSenderProfiles, getActiveSenderProfile, getSenderProfile,
+  createSenderProfile, updateSenderProfile, setActiveSenderProfile, deleteSenderProfile,
+  publicProfile,
+};

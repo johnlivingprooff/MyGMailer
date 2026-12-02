@@ -88,7 +88,7 @@ label { display: block; font-size: 13.5px; font-weight: 600; margin: 10px 0 4px;
 .muted { color: var(--muted); font-weight: 400; }
 .small { font-size: 12.5px; } .mt { margin-top: 14px; }
 code { background: rgba(0, 0, 0, 0.4); padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); font-size: 12.5px; }
-input[type=text], input[type=email], textarea {
+input[type=text], input[type=email], input[type=password], textarea {
   width: 100%; padding: 10px 12px; border: 1px solid var(--line);
   border-radius: 12px; font: inherit; background: rgba(8, 8, 10, 0.55); color: var(--ink);
   -webkit-backdrop-filter: blur(8px);
@@ -252,3 +252,42 @@ footer code { border: 1px solid var(--line); }
 @media (prefers-reduced-motion: reduce) {
   .spin { animation: none; }
 }
+
+/* ---- Password gate ---- */
+.err-msg { color: var(--red); font-size: 12px; }
+.login-overlay {
+  position: fixed; inset: 0; z-index: 100;
+  display: grid; place-items: center; padding: 16px;
+  background: rgba(6, 6, 8, 0.82);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+.login-card {
+  width: 100%; max-width: 380px;
+  background: linear-gradient(160deg, rgba(58, 57, 62, 0.92), rgba(30, 29, 33, 0.92));
+  border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 24px; text-align: center;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+}
+.login-card h2 { margin: 12px 0 6px; font-size: 19px; }
+.login-card p { margin: 4px 0 10px; }
+.login-card form { text-align: left; margin-top: 8px; }
+.login-card .err-msg { margin: 6px 0; min-height: 14px; }
+.login-card .btn { width: 100%; }
+.login-logo { margin: 0 auto; }
+body.locked { overflow: hidden; }
+
+/* ---- Settings: saved senders ---- */
+.profile-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.profile-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; background: rgba(0, 0, 0, 0.3);
+}
+.profile-row.active { border-color: rgba(127, 185, 138, 0.5); }
+.profile-main { min-width: 200px; }
+.profile-actions { margin: 0; justify-content: flex-end; }
+
+/* Floating toast (visible in any view) */
+.toast-float { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 200; max-width: 90vw; padding: 10px 16px; border-radius: 12px; font-weight: 600; font-size: 14px; border: 1px solid var(--line); background: var(--card-solid); box-shadow: 0 10px 34px rgba(0,0,0,0.5); }
+.toast-float.ok { color: var(--green); border-color: rgba(127,185,138,0.5); }
+.toast-float.err { color: var(--red); border-color: rgba(224,128,111,0.5); }

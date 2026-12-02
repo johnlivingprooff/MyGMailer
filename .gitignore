@@ -1,5 +1,7 @@
 .env
 node_modules/
+# Password gate: session secret, password hash, encryption key
+.auth.json
 dist/
 # Audit trail (contains recipient emails + engagement data)
 data/
